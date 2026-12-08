@@ -39,6 +39,7 @@ TEXTS = {
             "/random — вкл/выкл случайный порядок\n"
             "/interval 600 — интервал в секундах\n"
             "/set Имя | Фамилия — задать имя вручную (ставит паузу)\n"
+            "/conn [ID] — проверить/задать ID подключения\n"
             "/lang ru|en|ro — язык интерфейса"
         ),
         "status": (
@@ -80,6 +81,7 @@ TEXTS = {
             "/random — toggle random order\n"
             "/interval 600 — interval in seconds\n"
             "/set First | Last — set a name manually (pauses auto-change)\n"
+            "/conn [ID] — check/set the connection ID\n"
             "/lang ru|en|ro — interface language"
         ),
         "status": (
@@ -121,6 +123,7 @@ TEXTS = {
             "/random — ordine aleatorie pornit/oprit\n"
             "/interval 600 — intervalul în secunde\n"
             "/set Prenume | Nume — setează numele manual (pune pe pauză)\n"
+            "/conn [ID] — verifică/setează ID-ul conexiunii\n"
             "/lang ru|en|ro — limba interfeței"
         ),
         "status": (
@@ -376,6 +379,23 @@ async def cmd_set(m: Message, command: CommandObject, bot: Bot):
     state["running"] = False
     err = await apply_name(bot, first, last)
     await m.answer(t("set_ok") if not err else t("set_fail", err=err))
+
+
+@dp.message(Command("conn"), owner_only)
+async def cmd_conn(m: Message, command: CommandObject, bot: Bot):
+    arg = (command.args or "").strip()
+    if arg:
+        state["conn_id"] = arg
+    cid = state["conn_id"]
+    if not cid:
+        await m.answer("Nu există niciun ID de conexiune.")
+        return
+    try:
+        c = await bot.get_business_connection(cid)
+        await m.answer(f"ID: {cid}\nValid: da\nActiv: {c.is_enabled}")
+    except TelegramAPIError as e:
+        msg = getattr(e, "message", None) or str(e)
+        await m.answer(f"ID: {cid}\nInvalid: {msg}")
 
 
 async def start_web():
