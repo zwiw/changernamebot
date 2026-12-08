@@ -8,17 +8,17 @@ from zoneinfo import ZoneInfo
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import BusinessConnection, Message
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-OWNER_ID = int(os.environ["OWNER_ID"])                      
-BUSINESS_CONNECTION_ID = os.environ.get("BUSINESS_CONNECTION_ID")
+OWNER_ID = int(os.environ["OWNER_ID"])
+BUSINESS_CONNECTION_ID = (os.environ.get("BUSINESS_CONNECTION_ID") or "").strip() or None
 DEFAULT_INTERVAL = int(os.environ.get("INTERVAL", "300"))
-TZ_NAME = os.environ.get("TZ_NAME", "Europe/Chisinau")        
-BOT_LANG = os.environ.get("BOT_LANG", "ro")                
-PORT = int(os.environ.get("PORT", "10000"))                   
+TZ_NAME = os.environ.get("TZ_NAME", "Europe/Chisinau")
+BOT_LANG = os.environ.get("BOT_LANG", "ro")
+PORT = int(os.environ.get("PORT", "10000"))
 NAMES_FILE = Path("names.txt")
 MIN_INTERVAL = 60
 
@@ -48,7 +48,9 @@ TEXTS = {
         "acc_on": "подключён", "acc_off": "не подключён",
         "run_on": "работает", "run_off": "на паузе",
         "order_rand": "случайный", "order_loop": "по кругу",
-        "next": "Меняю имя…",
+        "next_ok": "Готово: {name}",
+        "next_none": "Сейчас нет доступных имён.",
+        "next_fail": "Не вышло: {err}",
         "stop": "Пауза. Продолжить: /start",
         "start": "Автосмена включена.",
         "reload": "Загружено имён: {n}",
@@ -87,7 +89,9 @@ TEXTS = {
         "acc_on": "connected", "acc_off": "not connected",
         "run_on": "running", "run_off": "paused",
         "order_rand": "random", "order_loop": "in a loop",
-        "next": "Changing the name…",
+        "next_ok": "Done: {name}",
+        "next_none": "No names are available right now.",
+        "next_fail": "Failed: {err}",
         "stop": "Paused. Resume with /start",
         "start": "Auto-change is on.",
         "reload": "Names loaded: {n}",
@@ -126,7 +130,9 @@ TEXTS = {
         "acc_on": "conectat", "acc_off": "neconectat",
         "run_on": "activă", "run_off": "pe pauză",
         "order_rand": "aleatorie", "order_loop": "în cerc",
-        "next": "Schimb numele…",
+        "next_ok": "Gata: {name}",
+        "next_none": "Nu sunt nume disponibile acum.",
+        "next_fail": "Nu a reușit: {err}",
         "stop": "Pauză. Continuați cu /start",
         "start": "Schimbarea automată este pornită.",
         "reload": "Nume încărcate: {n}",
@@ -154,7 +160,6 @@ wake = asyncio.Event()
 
 state = {
     "running": True,
-    "force": False,
     "interval": DEFAULT_INTERVAL,
     "random": False,
     "index": -1,
@@ -165,6 +170,10 @@ state = {
 }
 
 LINE_RE = re.compile(r"^\[(\d{1,2}:\d{2})-(\d{1,2}:\d{2})\]\s*(.+)$")
+
+
+def now_local() -> datetime:
+    return datetime.now(ZoneInfo(TZ_NAME))
 
 
 def parse_time(s: str) -> time:
@@ -202,7 +211,7 @@ def is_active(entry: dict, now: time) -> bool:
 
 
 def active_names() -> list:
-    now = datetime.now(ZoneInfo(TZ_NAME)).time()
+    now = now_local().time()
     return [n for n in state["names"] if is_active(n, now)]
 
 
@@ -230,28 +239,38 @@ async def apply_name(bot: Bot, first: str, last: str = "") -> str:
                 last_name=last or None,
             )
             state["current"] = (first, last)
-            print(f"[{datetime.now():%H:%M:%S}] Имя: {first} {last}".strip())
+            print(f"[{now_local():%H:%M:%S}] Имя: {first} {last}".strip())
             return ""
         except TelegramRetryAfter as e:
             await asyncio.sleep(e.retry_after + 1)
-        except TelegramBadRequest as e:
-            print(f"Ошибка: {e.message}")
-            return e.message
+        except TelegramAPIError as e:
+            msg = getattr(e, "message", None) or str(e)
+            print(f"Ошибка: {msg}")
+            return msg
+
+
+async def change_now(bot: Bot) -> str:
+    """Меняет имя на следующее. Возвращает текст ответа для пользователя."""
+    entry = pick_next()
+    if not entry:
+        return t("next_none")
+    err = await apply_name(bot, entry["first"], entry["last"])
+    if err:
+        return t("next_fail", err=err)
+    return t("next_ok", name=f"{entry['first']} {entry['last']}".strip())
 
 
 async def worker(bot: Bot):
     while True:
-        if state["running"] or state["force"]:
-            entry = pick_next()
-            if entry:
-                await apply_name(bot, entry["first"], entry["last"])
-            state["force"] = False
         wake.clear()
         try:
             await asyncio.wait_for(wake.wait(), timeout=state["interval"])
         except asyncio.TimeoutError:
             pass
-
+        if state["running"]:
+            entry = pick_next()
+            if entry:
+                await apply_name(bot, entry["first"], entry["last"])
 
 
 @dp.business_connection()
@@ -265,9 +284,11 @@ async def on_connection(conn: BusinessConnection, bot: Bot):
     state["conn_id"] = conn.id
     rights = getattr(conn, "rights", None)
     text = t("connected", id=conn.id)
-    if not bool(getattr(rights, "can_change_name", False)):
+    # Avertisment doar dacă Telegram a trimis explicit drepturile și lipsește schimbarea numelui
+    if rights is not None and not getattr(rights, "can_edit_name", False):
         text += t("no_right")
     await bot.send_message(OWNER_ID, text + "\n\n" + t("help"))
+
 
 owner_only = F.from_user.id == OWNER_ID
 
@@ -303,10 +324,8 @@ async def cmd_status(m: Message):
 
 
 @dp.message(Command("next"), owner_only)
-async def cmd_next(m: Message):
-    state["force"] = True
-    wake.set()
-    await m.answer(t("next"))
+async def cmd_next(m: Message, bot: Bot):
+    await m.answer(await change_now(bot))
 
 
 @dp.message(Command("stop"), owner_only)
@@ -318,7 +337,6 @@ async def cmd_stop(m: Message):
 @dp.message(Command("start"), owner_only)
 async def cmd_start(m: Message):
     state["running"] = True
-    wake.set()
     await m.answer(t("start") + "\n\n" + t("help"))
 
 
@@ -344,6 +362,7 @@ async def cmd_interval(m: Message, command: CommandObject):
         await m.answer(t("interval_min", n=MIN_INTERVAL))
     else:
         state["interval"] = int(arg)
+        wake.set()  # reia ciclul imediat cu noul interval
         await m.answer(t("interval_ok", n=arg))
 
 
